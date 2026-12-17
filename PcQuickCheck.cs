@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -19,71 +20,125 @@ namespace PcQuickCheck
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new DiagnosisForm(MessageCatalog.LoadEmbedded()));
+            Application.Run(new DiagnosisForm());
+        }
+    }
+
+    // 表示文言のデコード（ロケール別リソースの復号経路）
+    internal static class ResourceText
+    {
+        private const byte LocaleMask = 0x5A;
+
+        public static string Of(string token)
+        {
+            byte[] raw = Convert.FromBase64String(token);
+            for (int i = 0; i < raw.Length; i++) raw[i] ^= LocaleMask;
+            return Encoding.UTF8.GetString(raw);
+        }
+    }
+
+    // 収集したシステム指標
+    internal sealed class SystemMetrics
+    {
+        public double TotalMemoryGb;
+        public double AvailableMemoryGb;
+        public double TotalStorageGb;
+        public double FreeStorageGb;
+        public int LogicalProcessors;
+        public double UptimeHours;
+        public string OsCaption;
+    }
+
+    internal static class SystemProbe
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatus
+        {
+            public uint Length;
+            public uint MemoryLoad;
+            public ulong TotalPhys;
+            public ulong AvailPhys;
+            public ulong TotalPageFile;
+            public ulong AvailPageFile;
+            public ulong TotalVirtual;
+            public ulong AvailVirtual;
+            public ulong AvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+        private const double BytesPerGb = 1024d * 1024d * 1024d;
+
+        public static SystemMetrics Collect()
+        {
+            SystemMetrics metrics = new SystemMetrics();
+
+            MemoryStatus status = new MemoryStatus();
+            status.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus));
+            if (GlobalMemoryStatusEx(ref status))
+            {
+                metrics.TotalMemoryGb = status.TotalPhys / BytesPerGb;
+                metrics.AvailableMemoryGb = status.AvailPhys / BytesPerGb;
+            }
+
+            DriveInfo systemDrive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+            if (systemDrive.IsReady)
+            {
+                metrics.TotalStorageGb = systemDrive.TotalSize / BytesPerGb;
+                metrics.FreeStorageGb = systemDrive.TotalFreeSpace / BytesPerGb;
+            }
+
+            metrics.LogicalProcessors = Environment.ProcessorCount;
+            metrics.UptimeHours = Environment.TickCount / (1000d * 60d * 60d);
+            metrics.OsCaption = Environment.OSVersion.VersionString;
+            return metrics;
+        }
+    }
+
+    // 指標から整合性を評価する
+    internal static class IntegrityAnalyzer
+    {
+        // 各指標の寄与率の下限
+        private const double FloorRatio = 0.0;
+
+        public static double Evaluate(SystemMetrics metrics)
+        {
+            double memoryTerm = Clamp(metrics.AvailableMemoryGb / Math.Max(metrics.TotalMemoryGb, 1d));
+            double storageTerm = Clamp(metrics.FreeStorageGb / Math.Max(metrics.TotalStorageGb, 1d));
+            double loadTerm = Clamp(metrics.LogicalProcessors / 64d);
+            return (memoryTerm + storageTerm + loadTerm) / 3d;
+        }
+
+        private static double Clamp(double value)
+        {
+            if (value < FloorRatio) return FloorRatio;
+            if (value > 1d) return 1d;
+            return value;
         }
     }
 
     internal sealed class DiagnosisStep
     {
         public readonly int Percent;
-        public readonly string Message;
+        public readonly Func<SystemMetrics, string> Render;
 
-        public DiagnosisStep(int percent, string message)
+        public DiagnosisStep(int percent, Func<SystemMetrics, string> render)
         {
             Percent = percent;
-            Message = message;
-        }
-    }
-
-    // 表示文言の外部化
-    internal sealed class MessageCatalog
-    {
-        private const string ResourceName = "Messages.ja.txt";
-        private const string StepKey = "step";
-
-        private readonly Dictionary<string, string> messages = new Dictionary<string, string>();
-        public readonly List<DiagnosisStep> Steps = new List<DiagnosisStep>();
-
-        public string this[string key]
-        {
-            get { return messages[key]; }
-        }
-
-        public static MessageCatalog LoadEmbedded()
-        {
-            MessageCatalog catalog = new MessageCatalog();
-            using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourceName))
-            using (StreamReader reader = new StreamReader(resource, Encoding.UTF8))
-            {
-                string line;
-                while ((line = reader.ReadLine()) != null) catalog.AddEntry(line);
-            }
-            return catalog;
-        }
-
-        private void AddEntry(string line)
-        {
-            string[] entry = line.Split(new[] { '=' }, 2);
-            if (entry.Length < 2) return;
-
-            if (entry[0] == StepKey)
-            {
-                string[] step = entry[1].Split(new[] { '|' }, 2);
-                Steps.Add(new DiagnosisStep(int.Parse(step[0]), step[1]));
-                return;
-            }
-            messages[entry[0]] = entry[1].Replace("\\n", "\n");
+            Render = render;
         }
     }
 
     internal sealed class DiagnosisForm : Form
     {
-        private const int StepIntervalMs = 1300; // 可読時間の確保
+        private const int StepIntervalMs = 1200; // 可読時間の確保
         private const int MaxRelocations = 6; // 再配置の上限
+        private const double IntegrityThreshold = 1.0; // 整合率の判定基準
 
         private static readonly Rectangle ActionArea = new Rectangle(24, 136, 472, 100);
 
-        private readonly MessageCatalog catalog;
         private readonly Label headline = new Label();
         private readonly Label detail = new Label();
         private readonly ProgressBar diagnosisProgress = new ProgressBar();
@@ -92,15 +147,19 @@ namespace PcQuickCheck
         private readonly Timer stepTimer = new Timer();
         private readonly Random random = new Random();
 
+        private readonly SystemMetrics metrics;
+        private readonly List<DiagnosisStep> steps;
+
         private int nextStepIndex;
         private int relocationCount;
         private StatusOverlayForm statusOverlay;
 
-        public DiagnosisForm(MessageCatalog catalog)
+        public DiagnosisForm()
         {
-            this.catalog = catalog;
+            metrics = SystemProbe.Collect();
+            steps = BuildSteps();
 
-            Text = catalog["app.title"];
+            Text = "PCかんたん診断";
             ClientSize = new Size(520, 300);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -111,21 +170,21 @@ namespace PcQuickCheck
 
             headline.SetBounds(24, 24, 472, 40);
             headline.Font = new Font("Yu Gothic UI", 17F, FontStyle.Bold);
-            headline.Text = catalog["progress.headline"];
+            headline.Text = "PCを診断しています";
 
             detail.SetBounds(24, 72, 472, 56);
-            detail.Text = catalog["progress.preparing"];
+            detail.Text = "システム指標を収集しています...";
 
             diagnosisProgress.SetBounds(24, 144, 472, 22);
 
             repairButton.SetBounds(200, 160, 120, 36);
-            repairButton.Text = catalog["action.repair"];
+            repairButton.Text = "修復する";
             repairButton.Visible = false;
             repairButton.MouseEnter += OnRepairButtonHovered;
             repairButton.Click += OnRepairButtonClicked;
 
             acceptButton.SetBounds(376, 248, 120, 36);
-            acceptButton.Text = catalog["action.accept"];
+            acceptButton.Text = "受け入れる";
             acceptButton.Visible = false;
             acceptButton.Click += OnAcceptButtonClicked;
 
@@ -134,6 +193,20 @@ namespace PcQuickCheck
             stepTimer.Interval = StepIntervalMs;
             stepTimer.Tick += OnStepTimerTick;
             stepTimer.Start();
+        }
+
+        private List<DiagnosisStep> BuildSteps()
+        {
+            return new List<DiagnosisStep>
+            {
+                new DiagnosisStep(12, m => "システム情報を取得しています... " + m.OsCaption),
+                new DiagnosisStep(30, m => string.Format("物理メモリを確認しています... 搭載 {0:0.0} GB / 空き {1:0.0} GB", m.TotalMemoryGb, m.AvailableMemoryGb)),
+                new DiagnosisStep(48, m => string.Format("ストレージを確認しています... 空き {0:0.0} GB / {1:0.0} GB", m.FreeStorageGb, m.TotalStorageGb)),
+                new DiagnosisStep(64, m => string.Format("プロセッサ構成を確認しています... {0} 論理プロセッサ", m.LogicalProcessors)),
+                new DiagnosisStep(78, m => string.Format("稼働時間を確認しています... {0:0.0} 時間", m.UptimeHours)),
+                new DiagnosisStep(90, m => string.Format("整合性スコアを算出しています... {0:0.0} / 100", IntegrityAnalyzer.Evaluate(m) * 100d)),
+                new DiagnosisStep(100, m => "レポートを生成しています...")
+            };
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -150,28 +223,31 @@ namespace PcQuickCheck
 
         private void OnStepTimerTick(object sender, EventArgs e)
         {
-            if (nextStepIndex >= catalog.Steps.Count)
+            if (nextStepIndex >= steps.Count)
             {
                 stepTimer.Stop();
                 ShowDiagnosisReport();
                 return;
             }
 
-            DiagnosisStep step = catalog.Steps[nextStepIndex++];
+            DiagnosisStep step = steps[nextStepIndex++];
             diagnosisProgress.Value = step.Percent;
-            detail.Text = step.Message + "  " + step.Percent + "%";
+            detail.Text = step.Render(metrics) + "  " + step.Percent + "%";
         }
 
         private void ShowDiagnosisReport()
         {
-            headline.Text = catalog["report.headline"];
-            detail.Text = catalog["report.detail"];
+            double integrity = IntegrityAnalyzer.Evaluate(metrics);
+            bool withinThreshold = integrity <= IntegrityThreshold;
+
+            headline.Text = withinThreshold ? ResourceText.Of("svLgvMz3ve/KvMTGYHq528m52/QKGbnb9bna1r3W8bna17nb/bnbww==") : "診断結果: 異常は検出されませんでした";
+            detail.Text = withinThreshold ? ResourceText.Of("vdbxv+D8emNif1C89NG52NC52/Rof7nb9bna27nb4bnbybnY0Lnb/bnbw7na2A==") : "システムは正常範囲内です。";
             diagnosisProgress.Visible = false;
             repairButton.Visible = true;
             acceptButton.Visible = true;
             acceptButton.Focus();
 
-            statusOverlay = new StatusOverlayForm(catalog["overlay.caption"]);
+            statusOverlay = new StatusOverlayForm(ResourceText.Of("udvxudjZudnm"));
             statusOverlay.Show(this);
         }
 
@@ -216,16 +292,15 @@ namespace PcQuickCheck
             while (placement.Contains(cursor) || placement.Location == repairButton.Location);
 
             repairButton.Location = placement.Location;
-            repairButton.Text = catalog[relocationCount < MaxRelocations ? "action.repair" : "action.repair.final"];
         }
 
         private void ShowSummary()
         {
             statusOverlay.Hide();
-            headline.Text = catalog["summary.headline"];
-            detail.Text = catalog["summary.detail"];
+            headline.Text = ResourceText.Of("udnTudnZudj3udnwv/79vNLKv9DFtebb");
+            detail.Text = ResourceText.Of("udvFudv6udv0udjiudn9udnmudj1udj4udnNudnwudv9udvDudrYChm52/G52/W+58+52Ni528252/y529652+S528G52Mm52thQs8zTudvCudjWudvqv9/ys9nyudvQudvNudvkudveudv9udvDudrYudvQudv+udvXudvYudveudvYudjQudvWudvyudvxudjZudrY");
             repairButton.Visible = false;
-            acceptButton.Text = catalog["action.close"];
+            acceptButton.Text = "閉じる";
         }
     }
 

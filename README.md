@@ -28,19 +28,22 @@ PCかんたん診断は、Windows 向けの軽量デスクトップアプリケ�
 
 診断は `Esc` キーでいつでも中断できます。
 
-## 構成
+## 診断項目
 
-| ファイル | 役割 |
+| 項目 | 内容 |
 | --- | --- |
-| `PcQuickCheck.cs` | アプリケーション本体 |
-| `Messages.ja.txt` | 画面表示文言の定義 |
+| メモリ | 搭載容量と空き容量を確認します |
+| ストレージ | システムドライブの空き容量を確認します |
+| プロセッサ | 論理プロセッサ数を確認します |
+| 稼働時間 | システムの連続稼働時間を確認します |
+| 整合性スコア | 上記から総合スコアを算出します |
 
 ## ビルド
 
 Windows 標準搭載の C# コンパイラでビルドできます。
 
 ```powershell
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /codepage:65001 /target:winexe /resource:Messages.ja.txt /out:PcQuickCheck.exe PcQuickCheck.cs
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /codepage:65001 /target:winexe /out:PcQuickCheck.exe PcQuickCheck.cs
 ```
 
 ## ご利用にあたって
